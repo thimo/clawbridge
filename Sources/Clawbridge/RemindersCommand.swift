@@ -15,6 +15,7 @@ struct RemindersCommand: AsyncParsableCommand {
             RemindersAllCommand.self,
             RemindersAddCommand.self,
             RemindersDeleteCommand.self,
+            RemindersMoveCommand.self,
         ]
     )
 }
@@ -256,6 +257,76 @@ struct RemindersDeleteCommand: AsyncParsableCommand {
             } catch {
                 store.reset()
                 throw CLIError("Failed to delete reminders: \(error.localizedDescription)")
+            }
+
+            try ReminderJSON.emit(targets, toFile: output)
+        } catch {
+            try ReminderJSON.emitError(error, toFile: output)
+            throw ExitCode.failure
+        }
+    }
+}
+
+struct RemindersMoveCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "move",
+        abstract: "Move reminders to another list, by id or every reminder of a list. Prints the moved reminders as JSON.",
+        discussion: "EventKit has no sections, so moved reminders land outside any section of the target list."
+    )
+
+    @Option(name: [.customShort("i"), .long], help: "Reminder id (repeatable). Not together with --from.")
+    var id: [String] = []
+
+    @Option(name: .long, help: "Move every reminder of this list, completed ones included.")
+    var from: String?
+
+    @Option(name: .long, help: "Name of the target list.")
+    var to: String
+
+    @Option(name: [.customShort("o"), .long], help: "Write JSON to this file instead of stdout.")
+    var output: String?
+
+    func run() async throws {
+        do {
+            guard id.isEmpty != (from == nil) else { throw CLIError("Pass either --id or --from.") }
+            let store = try await RemindersAccess.requestAccess()
+            let calendars = store.calendars(for: .reminder)
+
+            let matches = calendars.filter { $0.title == to }
+            guard matches.count == 1, let target = matches.first else {
+                throw CLIError("Expected one reminder list named '\(to)', found \(matches.count). Nothing moved.")
+            }
+
+            // Resolve every reminder first, so an unknown id or list moves nothing.
+            var targets: [EKReminder] = []
+            if let from {
+                let sources = calendars.filter { $0.title == from }
+                guard sources.count == 1, let source = sources.first else {
+                    throw CLIError("Expected one reminder list named '\(from)', found \(sources.count). Nothing moved.")
+                }
+                guard source.calendarIdentifier != target.calendarIdentifier else {
+                    throw CLIError("Source and target are the same list. Nothing moved.")
+                }
+                targets = try await RemindersAccess.fetchAll(store: store, listNames: [from])
+                    .filter { $0.calendar?.calendarIdentifier == source.calendarIdentifier }
+            } else {
+                for rid in id {
+                    guard let reminder = store.calendarItem(withIdentifier: rid) as? EKReminder else {
+                        throw CLIError("No reminder with id '\(rid)'. Nothing moved.")
+                    }
+                    targets.append(reminder)
+                }
+            }
+
+            do {
+                for reminder in targets {
+                    reminder.calendar = target
+                    try store.save(reminder, commit: false)
+                }
+                try store.commit()
+            } catch {
+                store.reset()
+                throw CLIError("Failed to move reminders: \(error.localizedDescription)")
             }
 
             try ReminderJSON.emit(targets, toFile: output)
